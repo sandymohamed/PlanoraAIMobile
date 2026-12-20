@@ -33,6 +33,9 @@ import {
 } from "@/services/focusSessionService";
 
 type Status = "idle" | "running" | "paused";
+type TimerPhase = "focus" | "break";
+
+const POMODORO_BREAK_MINUTES = 5;
 
 const RING_SIZE = 260;
 const RING_STROKE = 12;
@@ -202,6 +205,20 @@ const createStyles = (colors: PlanoraColors) =>
     modeTextDisabled: {
       opacity: 0.7,
     },
+    modalSecondaryButton: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: spacing.sm,
+      alignSelf: "stretch",
+      backgroundColor: colors.surface,
+      paddingVertical: spacing.md,
+      borderRadius: 16,
+      borderWidth: 1,
+      borderColor: colors.borderSubtle,
+      marginBottom: spacing.sm,
+    },
+    modalSecondaryButtonText: { ...typography.h3, color: colors.text },
   });
 
 export const FocusScreen: React.FC = () => {
@@ -220,8 +237,10 @@ export const FocusScreen: React.FC = () => {
     focusedSeconds: 0,
   });
   const [completedMode, setCompletedMode] = useState<FocusMode | null>(null);
+  const [timerPhase, setTimerPhase] = useState<TimerPhase>("focus");
 
   const totalSecRef = useRef(FOCUS_MODES.pomodoro.minutes * 60);
+  const breakTotalSecRef = useRef(POMODORO_BREAK_MINUTES * 60);
   const endsAtRef = useRef<number | null>(null);
   const interval = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -233,19 +252,35 @@ export const FocusScreen: React.FC = () => {
   }, []);
 
   const handleComplete = useCallback(async () => {
+    // Only a Focus timer can complete a Focus session. Break timers are
+    // handled separately and never touch FocusStats.
+    if (timerPhase !== "focus") return;
+
     stopInterval();
     endsAtRef.current = null;
+
+    // Capture the real duration BEFORE resetting the UI. This fixes custom
+    // durations being recorded as the default Pomodoro/Deep duration.
+    const completedDuration = totalSecRef.current;
+
     setStatus("idle");
     setSecondsLeft(FOCUS_MODES[mode].minutes * 60);
     totalSecRef.current = FOCUS_MODES[mode].minutes * 60;
+
     await clearSession().catch(() => {});
-    const updated = await recordCompletedSession(totalSecRef.current).catch(
+
+    const updated = await recordCompletedSession(completedDuration).catch(
       () => null,
     );
     if (updated) setStats(updated);
-    track(AnalyticsEvents.FOCUS_SESSION_ENDED, { mode, completed: true });
+
+    track(AnalyticsEvents.FOCUS_SESSION_ENDED, {
+      mode,
+      durationSec: completedDuration,
+      completed: true,
+    });
     setCompletedMode(mode);
-  }, [mode, stopInterval]);
+  }, [mode, stopInterval, timerPhase]);
 
   const dismissComplete = useCallback(async () => {
     console.log("dismissComplete called");
@@ -259,6 +294,7 @@ export const FocusScreen: React.FC = () => {
       endsAtRef.current = null;
 
       setMode(session.mode);
+      setTimerPhase("focus");
       setStatus("idle");
 
       const defaultSeconds = FOCUS_MODES[session.mode].minutes * 60;
@@ -287,6 +323,21 @@ export const FocusScreen: React.FC = () => {
     [stopInterval],
   );
 
+  const handleBreakComplete = useCallback(async () => {
+    stopInterval();
+    endsAtRef.current = null;
+
+    // Breaks never create Focus sessions and never add Focus minutes.
+    await stopFocusAlarmSound().catch(() => {});
+
+    setTimerPhase("focus");
+    setStatus("idle");
+    const total = FOCUS_MODES[mode].minutes * 60;
+    totalSecRef.current = total;
+    setSecondsLeft(total);
+    breakTotalSecRef.current = POMODORO_BREAK_MINUTES * 60;
+  }, [mode, stopInterval]);
+
   const tick = useCallback(() => {
     if (endsAtRef.current == null) return;
     const remaining = Math.max(
@@ -295,9 +346,13 @@ export const FocusScreen: React.FC = () => {
     );
     setSecondsLeft(remaining);
     if (remaining <= 0) {
-      handleComplete();
+      if (timerPhase === "break") {
+        handleBreakComplete();
+      } else {
+        handleComplete();
+      }
     }
-  }, [handleComplete]);
+  }, [handleBreakComplete, handleComplete, timerPhase]);
 
   const startInterval = useCallback(() => {
     stopInterval();
@@ -374,6 +429,8 @@ export const FocusScreen: React.FC = () => {
   const resetToMode = (m: FocusMode, persistClear = true) => {
     stopInterval();
     endsAtRef.current = null;
+    setTimerPhase("focus");
+    breakTotalSecRef.current = POMODORO_BREAK_MINUTES * 60;
     const total = FOCUS_MODES[m].minutes * 60;
     totalSecRef.current = total;
     setSecondsLeft(total);
@@ -383,6 +440,7 @@ export const FocusScreen: React.FC = () => {
 
   const beginCountdown = async (fromSeconds: number) => {
     console.log("beginCountdown called with fromSeconds:", fromSeconds);
+    setTimerPhase("focus");
     const endsAt = Date.now() + fromSeconds * 1000;
     endsAtRef.current = endsAt;
     if (status === "idle") totalSecRef.current = fromSeconds;
@@ -408,7 +466,39 @@ export const FocusScreen: React.FC = () => {
     }).catch(() => {});
   };
 
+  const beginBreak = async (fromSeconds: number, preserveTotal = false) => {
+    stopInterval();
+    setTimerPhase("break");
+
+    // Break has its own duration and never changes Focus stats.
+    if (!preserveTotal) {
+      breakTotalSecRef.current = fromSeconds;
+    }
+    totalSecRef.current = breakTotalSecRef.current;
+    setSecondsLeft(fromSeconds);
+
+    const endsAt = Date.now() + fromSeconds * 1000;
+    endsAtRef.current = endsAt;
+    setStatus("running");
+    startInterval();
+
+    try {
+      await scheduleFocusAlarm(endsAt, isArabic ? "استراحة" : "Break");
+    } catch {
+      showAlert(
+        t("focusScreen.backgroundAlarmTitle"),
+        t("focusScreen.backgroundAlarmMessage"),
+        { variant: "warning" },
+      );
+    }
+  };
+
   const onStart = async () => {
+    if (timerPhase === "break") {
+      await beginBreak(secondsLeft);
+      return;
+    }
+
     track(AnalyticsEvents.FOCUS_SESSION_STARTED, {
       mode,
       durationSec: secondsLeft,
@@ -427,6 +517,10 @@ export const FocusScreen: React.FC = () => {
     setStatus("paused");
     console.log("onPause: remaining seconds:", remaining);
     await cancelFocusAlarm().catch(() => {});
+
+    // Breaks are intentionally not persisted as FocusSession records.
+    if (timerPhase === "break") return;
+
     await saveSession({
       mode,
       durationSec: totalSecRef.current,
@@ -437,27 +531,41 @@ export const FocusScreen: React.FC = () => {
     }).catch(() => {});
   };
 
-  const onResume = () => beginCountdown(secondsLeft);
+  const onResume = () =>
+    timerPhase === "break"
+      ? beginBreak(secondsLeft, true)
+      : beginCountdown(secondsLeft);
 
   const onReset = async () => {
     console.log("Resetting focus session");
     await clearSession().catch(() => {});
+    await cancelFocusAlarm().catch(() => {});
     resetToMode(mode, false);
   };
 
   const onSelectMode = (m: FocusMode) => {
-    if (m === mode) return;
+    if (status !== "idle" || timerPhase !== "focus" || m === mode) return;
     setMode(m);
     resetToMode(m, true);
   };
 
   const adjustMinutes = (deltaMin: number) => {
     if (status !== "idle") return;
+
+    const currentMinutes = Math.round(secondsLeft / 60);
     const nextMin = Math.min(
       MAX_MINUTES,
-      Math.max(MIN_MINUTES, Math.round(secondsLeft / 60) + deltaMin),
+      Math.max(MIN_MINUTES, currentMinutes + deltaMin),
     );
     const total = nextMin * 60;
+
+    if (timerPhase === "break") {
+      breakTotalSecRef.current = total;
+      totalSecRef.current = total;
+      setSecondsLeft(total);
+      return;
+    }
+
     totalSecRef.current = total;
     setSecondsLeft(total);
   };
@@ -516,9 +624,8 @@ export const FocusScreen: React.FC = () => {
         </View>
          <View style={styles.statCard}>
           <Text style={styles.statValue}>
-            {" "}
-            {/* {Math.round(stats.focusedSeconds / 60)} {" "} */}
-            {Math.round(totalSecRef.current / 60)} {" "}
+            
+           {Math.round(stats.focusedSeconds / 60)} {" "} 
             {t("focusScreen.min")}{" "}
           </Text>
           <Text
@@ -542,7 +649,7 @@ export const FocusScreen: React.FC = () => {
         ]}
       >
         {(Object.keys(FOCUS_MODES) as FocusMode[]).map((k) => {
-          const isDisabled = status !== "idle";
+          const isDisabled = status !== "idle" || timerPhase === "break";
 
           return (
             <TouchableOpacity
@@ -608,11 +715,15 @@ export const FocusScreen: React.FC = () => {
               },
             ]}
           >
-            {status === "running"
-              ? t("focusScreen.inFocus")
-              : status === "paused"
-                ? t("focusScreen.paused")
-                : t(`focusScreen.modes.${mode}.tagline`)}
+            {timerPhase === "break"
+              ? isArabic
+                ? "استراحة"
+                : "Break"
+              : status === "running"
+                ? t("focusScreen.inFocus")
+                : status === "paused"
+                  ? t("focusScreen.paused")
+                  : t(`focusScreen.modes.${mode}.tagline`)}
           </Text>
           {status === "idle" && (
             <View
@@ -665,11 +776,13 @@ export const FocusScreen: React.FC = () => {
             <Text style={styles.startText}>
               {status === "paused"
                 ? t("focusScreen.resume")
-                : t("focusScreen.startSession")}
+                : timerPhase === "break"
+                  ? t("focusScreen.startBreak", { defaultValue: isArabic ? "ابدأ الاستراحة" : "Start Break" })
+                  : t("focusScreen.startSession")}
             </Text>
           </TouchableOpacity>
         )}
-        {status !== "idle" && (
+        {(status !== "idle" || timerPhase === "break") && (
           <TouchableOpacity style={styles.resetBtn} onPress={onReset}>
             <Text
               style={[
@@ -717,6 +830,37 @@ export const FocusScreen: React.FC = () => {
                   : t("focusScreen.title"),
               })}
             </Text>
+            {completedMode === "pomodoro" && (
+              <TouchableOpacity
+                style={[
+                  styles.modalSecondaryButton,
+                  { flexDirection: isArabic ? "row-reverse" : "row" },
+                ]}
+                onPress={async () => {
+                  setCompletedMode(null);
+                  await stopFocusAlarmSound().catch(() => {});
+                  await clearSession().catch(() => {});
+
+                  // Enter Break setup first so the user can choose the break
+                  // duration with the existing +/- controls before starting.
+                  stopInterval();
+                  endsAtRef.current = null;
+                  setTimerPhase("break");
+                  setStatus("idle");
+                  breakTotalSecRef.current =
+                    POMODORO_BREAK_MINUTES * 60;
+                  totalSecRef.current = breakTotalSecRef.current;
+                  setSecondsLeft(breakTotalSecRef.current);
+                }}
+                activeOpacity={0.85}
+              >
+                <Icon name="coffee" size={20} color={colors.text} />
+                <Text style={styles.modalSecondaryButtonText}>
+                  {isArabic ? "ابدأ الاستراحة" : "Start Break"}
+                </Text>
+              </TouchableOpacity>
+            )}
+
             <TouchableOpacity
               style={[
                 styles.modalButton,
